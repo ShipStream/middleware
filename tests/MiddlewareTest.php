@@ -1,5 +1,8 @@
 <?php
 
+use GuzzleHttp\Handler\MockHandler;
+use GuzzleHttp\HandlerStack;
+use GuzzleHttp\Middleware as GuzzleMiddleware;
 use GuzzleHttp\Psr7\Request;
 use GuzzleHttp\Psr7\Response;
 
@@ -122,5 +125,106 @@ class MiddlewareTest extends Plugin_Test_Case
         $plugin->callEvent('handleSampleEvent', ['order_id' => 99]);
         $this->assertInstanceOf(Varien_Object::class, $plugin->lastEventData);
         $this->assertSame(99, $plugin->lastEventData->getOrderId());
+    }
+
+    public function testVarienObjectToJsonWorksWithoutZend(): void
+    {
+        $obj = new Varien_Object(['sku' => 'ABC', 'qty' => 2]);
+        $this->assertSame('{"sku":"ABC","qty":2}', $obj->toJson());
+    }
+
+    public function testJsonClientLoginCallAndSessionExpiryRetry(): void
+    {
+        $history = [];
+        $mock = new MockHandler([
+            // Initial login
+            new Response(200, ['Content-Type' => 'application/json'], '{"jsonrpc":"2.0","result":"sess-1","id":"1"}'),
+            // First call fails with session expired (-32005)
+            new Response(200, ['Content-Type' => 'application/json'], '{"jsonrpc":"2.0","error":{"code":-32005,"message":"Session expired."},"id":"2"}'),
+            // Re-login after expiry
+            new Response(200, ['Content-Type' => 'application/json'], '{"jsonrpc":"2.0","result":"sess-2","id":"3"}'),
+            // Retried call succeeds
+            new Response(200, ['Content-Type' => 'application/json'], '{"jsonrpc":"2.0","result":[{"sku":"SKU-1"}],"id":"4"}'),
+        ]);
+        $stack = HandlerStack::create($mock);
+        $stack->push(GuzzleMiddleware::history($history));
+
+        $logs = [];
+        $cache = [];
+        $framework = new class($logs, $cache) {
+            public function __construct(public array &$logs, public array &$cache) {}
+            public function log(string $message, ?string $destination = NULL): void { $this->logs[] = [$destination, $message]; }
+            public function loadCache(string $key): mixed { return $this->cache[$key] ?? FALSE; }
+            public function saveCache(string $key, mixed $value, mixed $lifetime = FALSE): void { $this->cache[$key] = $value; }
+        };
+
+        $client = new Middleware_JsonClient(
+            [
+                'base_url' => 'https://wms.example.com/api/jsonrpc/',
+                'login' => 'api_user',
+                'password' => 'api_pass',
+                'debug' => TRUE,
+            ],
+            [
+                'handler' => $stack,
+                'useragent' => 'ShipStreamMiddleware/1.0 (Test)',
+                'keepalive' => TRUE,
+            ],
+            $framework
+        );
+
+        $result = $client->call('inventory.list', ['SKU-1']);
+        $this->assertSame([['sku' => 'SKU-1']], $result);
+        $this->assertCount(4, $history);
+
+        // Verify legacy headers & debug cookie mapped properly
+        $firstReq = $history[0]['request'];
+        $this->assertSame('ShipStreamMiddleware/1.0 (Test)', $firstReq->getHeaderLine('User-Agent'));
+        $this->assertSame('keep-alive', $firstReq->getHeaderLine('Connection'));
+        $this->assertStringContainsString('XDEBUG_SESSION=PHPSTORM', $firstReq->getHeaderLine('Cookie'));
+
+        // Verify JSON-RPC retry used the fresh session ID
+        $retryBody = json_decode((string) $history[3]['request']->getBody(), TRUE);
+        $this->assertSame('call', $retryBody['method']);
+        $this->assertSame('sess-2', $retryBody['params'][0]);
+        $this->assertSame('inventory.list', $retryBody['params'][1]);
+        $this->assertSame(['SKU-1'], $retryBody['params'][2]);
+
+        // Verify cache holds updated session ID and debug logs were written
+        $this->assertSame(['sess-2'], array_values($cache));
+        $this->assertNotEmpty($logs);
+        $this->assertSame('requests.log', $logs[0][0]);
+    }
+
+    public function testJsonClientThrowsPluginExceptionOnHttpErrorAndRpcError(): void
+    {
+        $mock = new MockHandler([
+            new Response(500, [], 'Internal failure'),
+            new Response(200, ['Content-Type' => 'application/json'], '{"jsonrpc":"2.0","error":{"code":-32100,"message":"Order not found"},"id":"1"}'),
+        ]);
+        $client = new Middleware_JsonClient(
+            [
+                'base_url' => 'https://wms.example.com/api/jsonrpc/',
+                'login' => 'api_user',
+                'password' => 'api_pass',
+            ],
+            ['handler' => HandlerStack::create($mock)]
+        );
+        $client->setSessionId('sess-valid');
+
+        try {
+            $client->call('order.info', ['100']);
+            $this->fail('Expected Plugin_Exception for HTTP 500.');
+        } catch (Plugin_Exception $e) {
+            $this->assertStringContainsString('500', $e->getMessage());
+        }
+
+        try {
+            $client->call('order.info', ['100']);
+            $this->fail('Expected Plugin_Exception for JSON-RPC error.');
+        } catch (Plugin_Exception $e) {
+            $this->assertSame(100, $e->getCode());
+            $this->assertSame('(100) Order not found', $e->getMessage());
+        }
     }
 }

@@ -2,6 +2,7 @@
   "name": "shipstream/middleware",
   "description": "Lightweight dev environment for ShipStream Merchant Plugins",
   "type": "project",
+  "license": "proprietary",
   "require": {
     "ext-bcmath": "*",
     "ext-dom": "*",

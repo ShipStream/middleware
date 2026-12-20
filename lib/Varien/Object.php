@@ -484,8 +484,7 @@ class Varien_Object implements ArrayAccess
     protected function __toJson(array $arrAttributes = array())
     {
         $arrData = $this->toArray($arrAttributes);
-        $json = Zend_Json::encode($arrData);
-        return $json;
+        return json_encode($arrData, JSON_THROW_ON_ERROR);
     }
 
     /**
