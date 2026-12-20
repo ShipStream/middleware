@@ -5,15 +5,16 @@
  */
 class Plugin_Exception extends Exception
 {
-    const EDI_ENTITY_TYPE_TRANSACTION = 'transaction';
-    const EDI_ENTITY_TYPE_DOCUMENT = 'document';
-    const EDI_ENTITY_TYPE_MESSAGE = 'message';
+    public const EDI_ENTITY_TYPE_TRANSACTION = 'transaction';
+    public const EDI_ENTITY_TYPE_DOCUMENT = 'document';
+    public const EDI_ENTITY_TYPE_MESSAGE = 'message';
 
     protected ?string $_subjectType = NULL;
     protected ?string $_subjectName = NULL;
     protected ?string $_ediEntityType = NULL;
     protected ?int $_ediEntityId = NULL;
     protected bool $_skipAutoRetry = FALSE;
+    protected ?int $_maxRetries = NULL;
     private ?string $_signatureData = NULL;
 
     /**
@@ -25,12 +26,12 @@ class Plugin_Exception extends Exception
      * @param null|string $subjectType [optional] The subject type
      * @param null|string $subjectName [optional] The subject name
      */
-    public function __construct($message = '', $code = 0, Throwable $previous = NULL, $subjectType = NULL, $subjectName = NULL)
+    public function __construct($message = '', $code = 0, ?Throwable $previous = NULL, $subjectType = NULL, $subjectName = NULL)
     {
         $this->_subjectType = $subjectType;
         $this->_subjectName = $subjectName;
 
-        parent::__construct($message, $code, $previous);
+        parent::__construct($message, (int) $code, $previous);
     }
 
     /**
@@ -40,8 +41,8 @@ class Plugin_Exception extends Exception
      */
     public function setSubject($type, $name = NULL)
     {
-        $this->_subjectType = trim($type);
-        $this->_subjectName = trim($name);
+        $this->_subjectType = trim((string) $type);
+        $this->_subjectName = $name !== NULL ? trim((string) $name) : NULL;
 
         return $this;
     }
@@ -109,6 +110,23 @@ class Plugin_Exception extends Exception
     public function getSkipAutoRetry(): bool
     {
         return $this->_skipAutoRetry;
+    }
+
+    /**
+     * Set the maximum number of automatic retries (including first try)
+     *
+     * @return $this
+     */
+    public function setMaxRetries(?int $value)
+    {
+        $this->_maxRetries = $value;
+
+        return $this;
+    }
+
+    public function getMaxRetries(): ?int
+    {
+        return $this->_maxRetries;
     }
 
     public function setSignatureData(string $value): void

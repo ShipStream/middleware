@@ -23,6 +23,8 @@
                 <?php echo renderOauthTestData($plugin) ?><br />
                 <?php echo getOauthDisconnectButton($plugin) ?>
             <?php endif ?>
+        <?php elseif (!$plugin->oauthReadyToConnect()): ?>
+            <?php echo 'OAuth connection is not ready to connect.' ?>
         <?php elseif ($buttonHtml = $plugin->oauthGetConnectButton()): ?>
             <?php echo $buttonHtml ?>
         <?php else: ?>

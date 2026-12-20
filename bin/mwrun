@@ -1,3 +1,9 @@
 #!/bin/sh
 
-exec docker compose run -t --rm cli /usr/local/bin/php /var/www/html/run.php "$@"
+if [ -t 0 ] && [ -t 1 ]; then
+    TTY_FLAG="-t"
+else
+    TTY_FLAG="-T"
+fi
+
+exec docker compose run $TTY_FLAG --rm cli /usr/local/bin/php /var/www/html/run.php "$@"

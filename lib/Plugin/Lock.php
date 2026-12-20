@@ -5,87 +5,97 @@
  */
 class Plugin_Lock
 {
-    /**
-     * Filesystem lock properties
-     */
-    protected $_isLocked = NULL;
+    protected ?bool $_isLocked = NULL;
     protected $_lockFile = NULL;
-    protected $_fileName = NULL;
+    protected ?string $_fileName = NULL;
 
-    private $_lockFilePathPrefix;
+    private string $_lockFilePathPrefix = '';
 
     /**
-     * Set file name
-     *
-     * @param string $key
+     * @param string $key The filename to lock
      */
-    public function __construct($key)
+    public function __construct(string $key)
     {
         $this->_fileName = preg_replace('/[^\w-]+/', '-', $key);
-        $this->_isLocked = NULL;
-        $this->_lockFile = NULL;
     }
 
     /**
-     * Lock process without blocking.
-     * This method allow protect multiple process running and fast lock validation.
-     *
-     * @return $this
+     * Attempt to get the lock without blocking.
      */
-    public function lock()
+    public function lock(): bool
     {
-        $this->_isLocked = !! flock($this->_getLockFile(), LOCK_EX | LOCK_NB);
+        $this->_lock(LOCK_EX | LOCK_NB);
+        return (bool) $this->_isLocked;
+    }
+
+    /**
+     * Block until the lock is taken.
+     */
+    public function lockAndBlock(): static
+    {
+        $this->_lock(LOCK_EX);
         return $this;
     }
 
-    /**
-     * Lock and block process.
-     * If new instance of the process will try validate locking state
-     * script will wait until process will be unlocked
-     *
-     * @return $this
-     */
-    public function lockAndBlock()
+    protected function _lock(int $operation, int $depth = 0): void
     {
-        $this->_isLocked = !! flock($this->_getLockFile(), LOCK_EX);
-        return $this;
-    }
-
-    /**
-     * Unlock process
-     *
-     * @return $this
-     */
-    public function unlock()
-    {
-        $this->_isLocked = ! flock($this->_getLockFile(), LOCK_UN);
-        return $this;
-    }
-
-    /**
-     * Check if process is locked
-     *
-     * @return bool
-     */
-    public function isLocked()
-    {
-        if ($this->_isLocked !== NULL) {
-            return $this->_isLocked;
-        } else {
-            $fp = $this->_getLockFile();
-            if (flock($fp, LOCK_EX | LOCK_NB)) {
-                return ! flock($fp, LOCK_UN);
+        $fh = $this->_getLockFile();
+        try {
+            if ($operation & LOCK_NB) {
+                $this->_isLocked = flock($fh, $operation, $wouldBlock) && ! $wouldBlock;
+            } else {
+                $this->_isLocked = flock($fh, $operation);
             }
-            return TRUE;
+        } catch (TypeError $e) {
+            $this->_isLocked = NULL;
+        }
+        if ($this->_isLocked !== TRUE) {
+            $stat = fstat($fh);
+            if ( ! $stat || ! $stat['nlink']) { // retry if the file was deleted by another process
+                fclose($fh);
+                $this->_lockFile = NULL;
+                $this->_isLocked = FALSE;
+                if ($depth < 20) {
+                    $this->_lock($operation, $depth + 1);
+                }
+            }
+        }
+        if ($this->_isLocked) {
+            ftruncate($fh, 0);
+            fwrite($fh, getmypid() . "\n");
+            fflush($fh);
         }
     }
 
     /**
-     * Close file resource if it was opened
+     * Release the lock.
+     */
+    public function unlock(): static
+    {
+        if ($this->_lockFile && $this->_isLocked && @fstat($this->_lockFile)) {
+            flock($this->_getLockFile(), LOCK_UN);
+        }
+        $this->_isLocked = FALSE;
+        return $this;
+    }
+
+    /**
+     * Close file resource if it was opened (releasing the lock)
      */
     public function __destruct()
     {
         if ($this->_lockFile) {
+            if ($this->_isLocked) {
+                flock($this->_lockFile, LOCK_UN);
+            }
+            $stat = fstat($this->_lockFile);
+            if ($stat && $stat['nlink']) {
+                $this->lock();
+                if ($this->_isLocked) {
+                    @unlink($this->_getLockFilePath());
+                    $this->unlock();
+                }
+            }
             fclose($this->_lockFile);
         }
     }
@@ -98,23 +108,21 @@ class Plugin_Lock
     protected function _getLockFile()
     {
         if ($this->_lockFile === NULL) {
-            $file = $this->_lockFilePathPrefix . $this->_fileName;
-            if (is_file($file)) {
-                $this->_lockFile = fopen($file, 'w');
-            } else {
-                $this->_lockFile = fopen($file, 'x');
-            }
-            fwrite($this->_lockFile, date('r'));
+            $this->_lockFile = fopen($this->_getLockFilePath(), 'c');
         }
         return $this->_lockFile;
+    }
+
+    protected function _getLockFilePath(): string
+    {
+        return $this->_lockFilePathPrefix . $this->_fileName;
     }
 
     /**
      * @param string $path
      */
-    public function _setLockFilePathPrefix($path)
+    public function _setLockFilePathPrefix(string $path): void
     {
         $this->_lockFilePathPrefix = $path;
     }
-
 }

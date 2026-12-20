@@ -1,7 +1,8 @@
 <?php
-error_reporting(E_ALL | E_STRICT);
-ini_set('display_errors', 1);
-require __DIR__.'/../app/bootstrap.php';
+
+error_reporting(E_ALL);
+ini_set('display_errors', '1');
+require __DIR__ . '/../app/bootstrap.php';
 
 if (isset($_SERVER['PATH_INFO']) && preg_match_all('/\w+\/\w+/', $_SERVER['PATH_INFO'], $matches)) {
     foreach ($matches[0] as $data) {

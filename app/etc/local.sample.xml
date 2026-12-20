@@ -6,7 +6,9 @@
             <system>
                 <base_url>http://localhost/</base_url> <!-- public url to 'pub' directory -->
                 <app_title>ShipStream Middleware</app_title> <!-- name of the app - may be reported in some plugins -->
-                <log>stdout</log>                      <!-- stdout, syslog or file name (e.g. system.log) -->
+                <3pl_name></3pl_name>                  <!-- optional 3PL name returned by get3PLName() -->
+                <merchant_name></merchant_name>        <!-- optional merchant name returned by getMerchantName() -->
+                <log>main.log</log>                    <!-- log file name inside logs/ (e.g. main.log) -->
                 <timezone>America/New_York</timezone>  <!-- the merchant's configured default timezone -->
             </system>
 

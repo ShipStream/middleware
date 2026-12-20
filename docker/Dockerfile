@@ -1,20 +1,28 @@
-FROM php:8.2-fpm
+FROM php:8.4-fpm
 
-# Install SOAP
+# Install common PHP extensions used by ShipStream plugins
 RUN apt-get update -y \
-  && apt-get install -y libxml2-dev libpcre3-dev \
-  && apt-get clean -y \
-  && docker-php-ext-install soap \
-  && pecl install oauth \
-  && docker-php-ext-enable oauth
+  && apt-get install -y --no-install-recommends \
+       cron \
+       libgmp-dev \
+       libicu-dev \
+       libpcre3-dev \
+       libpng-dev \
+       libxml2-dev \
+       libyaml-dev \
+       libzip-dev \
+  && docker-php-ext-install -j"$(nproc)" bcmath gd gmp intl soap zip \
+  && pecl install oauth yaml \
+  && docker-php-ext-enable oauth yaml \
+  && rm -rf /var/lib/apt/lists/* /tmp/pear
 
 COPY php.ini /usr/local/etc/php/conf.d/zz-shipstream.ini
 
 # Add crontab file for cron mode
-RUN set -x && apt-get update && apt-get -y install --no-install-recommends -q cron && rm /etc/crontab
+RUN rm -f /etc/crontab
 COPY cron.sh /cron.sh
 COPY crontab /etc/middleware-crontab
-RUN crontab -u www-data /etc/middleware-crontab
+RUN chmod +x /cron.sh && crontab -u www-data /etc/middleware-crontab
 
 # Allow XDebug to be added at build time
 ARG XDEBUG

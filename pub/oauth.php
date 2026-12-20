@@ -1,22 +1,23 @@
 <?php
-error_reporting(E_ALL | E_STRICT);
-ini_set('display_errors', 1);
-require __DIR__.'/../app/bootstrap.php';
+
+error_reporting(E_ALL);
+ini_set('display_errors', '1');
+require __DIR__ . '/../app/bootstrap.php';
 
 if (isset($_SERVER['PATH_INFO']) && preg_match_all('/\w+\/\w+/', $_SERVER['PATH_INFO'], $matches)) {
     foreach ($matches[0] as $data) {
-        list($key, $value) = explode('/', $data);
+        [$key, $value] = explode('/', $data);
         if ( ! isset($_GET[$key])) {
             $_GET[$key] = $value;
         }
     }
 }
 
-$debug = ( ! empty($_GET['debug'])) ? TRUE : FALSE;
-$action = ( ! empty($_GET['action'])) ? (string)$_GET['action'] : NULL;
+$debug = ! empty($_GET['debug']);
+$action = ! empty($_GET['action']) ? (string) $_GET['action'] : NULL;
 
 try {
-    $plugin = isset($_GET['plugin']) ? $_GET['plugin'] : NULL;
+    $plugin = $_GET['plugin'] ?? NULL;
     if ( ! $plugin) {
         throw new Exception('Plugin not specified.', 400);
     }
@@ -38,17 +39,18 @@ try {
     }
 
     if ($redirect && ! headers_sent()) {
-        header('Location: '.$middleware->oauthGetUrl());
+        header('Location: ' . $middleware->oauthGetUrl());
         exit;
     }
 
     echo $middleware->renderPage('oauth_status.phtml');
-
-} catch (Exception $e) {
+} catch (Throwable $e) {
     if (empty($middleware)) {
         error_log($e->getMessage());
     } else {
         $middleware->logException($e);
     }
-    echo $e->getMessage();
+    $code = (int) $e->getCode();
+    http_response_code(($code >= 400 && $code < 600) ? $code : 500);
+    echo htmlspecialchars($e->getMessage(), ENT_QUOTES, 'UTF-8');
 }

@@ -38,7 +38,7 @@ function getOauthValidationErrors(Plugin_Abstract $plugin)
  */
 function getOauthConnectionActive(Plugin_Abstract $plugin)
 {
-    return !! $plugin->oauthGetTokenData();
+    return $plugin->oauthIsConnected();
 }
 
 /**
@@ -86,5 +86,8 @@ function renderOauthTestData(Plugin_Abstract $plugin)
 function getOauthDisconnectButton(Plugin_Abstract $plugin)
 {
     $url = $plugin->oauthGetUrl(['action' => 'disconnect']);
-    return '<a href="'.$url.'">Disconnect</a>';
+    if ($plugin->oauthSupportsPostDisconnect()) {
+        return '<form method="post" action="' . htmlspecialchars($url, ENT_QUOTES, 'UTF-8') . '" style="display:inline"><button type="submit">Disconnect</button></form>';
+    }
+    return '<a href="' . htmlspecialchars($url, ENT_QUOTES, 'UTF-8') . '">Disconnect</a>';
 }

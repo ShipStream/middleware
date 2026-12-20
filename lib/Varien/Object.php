@@ -32,6 +32,7 @@
  * @package    Varien_Object
  * @author      Magento Core Team <core@magentocommerce.com>
  */
+#[\AllowDynamicProperties]
 class Varien_Object implements ArrayAccess
 {
 

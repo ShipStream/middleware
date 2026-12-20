@@ -7,3 +7,5 @@ tmp
 .basedir
 vendor
 .env
+.phpunit.result.cache
+

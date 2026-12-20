@@ -1,20 +1,17 @@
 <?php
 
-error_reporting(E_ALL | E_STRICT);
-ini_set('display_errors', 1);
-require __DIR__.'/../app/bootstrap.php';
+error_reporting(E_ALL);
+ini_set('display_errors', '1');
+require __DIR__ . '/../app/bootstrap.php';
 
-$debug = FALSE;
-if ( ! empty($_GET['debug'])) {
-    $debug = TRUE;
-}
+$debug = ! empty($_GET['debug']);
 
 try {
-    $plugin = isset($_GET['plugin']) ? $_GET['plugin'] : NULL;
+    $plugin = $_GET['plugin'] ?? NULL;
     if ( ! $plugin) {
         throw new Exception('Plugin not specified.', 400);
     }
-    $method = isset($_GET['method']) ? $_GET['method'] : NULL;
+    $method = $_GET['method'] ?? NULL;
     if ( ! $method) {
         throw new Exception('Method not specified.', 400);
     }
@@ -36,11 +33,13 @@ try {
         $middleware->log(sprintf('Received callback for %s/%s', $plugin, $method));
     }
     $middleware->callbackController($method, $query, $headers, $data);
-} catch (Exception $e) {
+} catch (Throwable $e) {
     if (empty($middleware)) {
         error_log($e->getMessage());
     } else {
         $middleware->logException($e);
     }
-    http_response_code($e->getCode() ?: 500);
+    $code = (int) $e->getCode();
+    http_response_code(($code >= 400 && $code < 600) ? $code : 500);
 }
+

@@ -4,21 +4,42 @@ define('DS', DIRECTORY_SEPARATOR);
 define('PS', PATH_SEPARATOR);
 define('BP', dirname(dirname(__FILE__)));
 
-ini_set('log_errors ', 1);
+ini_set('log_errors', '1');
 ini_set('error_log', BP . DS . 'logs' . DS . 'error.log');
 
 // Only approved libraries may be used in plugins
 set_include_path(BP . DS . 'lib');
 
 include_once 'Middleware' . DS . 'Autoload.php';
-require BP.DS.'vendor/autoload.php';
+require_once 'Varien' . DS . 'Object.php';
+require_once 'Plugin' . DS . 'Exception.php';
+require BP . DS . 'vendor/autoload.php';
 
-// Some classes that just need to be defined to suppress IDE errors
-class Plugin_IngestResult {}
-class MWE_EDI_Model_Message {}
-class MWE_EDI_Model_Document {}
-class MWE_Integration_Model_Subscription {}
-class MWE_EDI_Model_Resource_Message_Collection {}
+// Lightweight stubs for WMS-only classes referenced in Plugin_Abstract type hints
+if ( ! class_exists('Mage_Core_Exception', FALSE)) {
+    class Mage_Core_Exception extends Exception {}
+}
+if ( ! class_exists('Integration_Exception', FALSE)) {
+    class Integration_Exception extends Plugin_Exception {}
+}
+if ( ! class_exists('MWE_Plugin_Model_Subscription', FALSE)) {
+    class MWE_Plugin_Model_Subscription extends Varien_Object {}
+}
+if ( ! class_exists('MWE_Core_Model_Shipping_Account_Carrier_Config', FALSE)) {
+    class MWE_Core_Model_Shipping_Account_Carrier_Config extends Varien_Object {}
+}
+if ( ! class_exists('MWE_EDI_Model_Message', FALSE)) {
+    class MWE_EDI_Model_Message {}
+}
+if ( ! class_exists('MWE_EDI_Model_Document', FALSE)) {
+    class MWE_EDI_Model_Document {}
+}
+if ( ! class_exists('MWE_Integration_Model_Subscription', FALSE)) {
+    class MWE_Integration_Model_Subscription {}
+}
+if ( ! class_exists('MWE_EDI_Model_Resource_Message_Collection', FALSE)) {
+    class MWE_EDI_Model_Resource_Message_Collection {}
+}
 
 final class Middleware
 {
@@ -28,8 +49,9 @@ final class Middleware
     /** @var null|Varien_Simplexml_Element */
     private $_info;
 
-    /** @var null|string */
     private string $_plugin;
+
+    /** @var Plugin_Abstract */
     private $_pluginInstance;
 
     /** @var resource[] */
@@ -54,8 +76,8 @@ final class Middleware
         $this->_requestId = bin2hex(random_bytes(4));
 
         // Load plugin instance
-        Middleware_Autoload::register($plugin, array($this, 'loadPluginClass'));
-        $class = $plugin.'_Plugin';
+        Middleware_Autoload::register($plugin, [$this, 'loadPluginClass']);
+        $class = $plugin . '_Plugin';
         $object = new $class($plugin);
         if ( ! $object instanceof Plugin_Abstract) {
             throw new Exception('The plugin object must be an instance of Plugin_Abstract.');
@@ -75,31 +97,29 @@ final class Middleware
 
     /**
      * An event array has 3 elements:
-     * [string method, Varien_Object param, int|null delay in seconds]
-     *
-     * @param array $event 
-     * @return void 
+     * [string method, Varien_Object param, int|DateTimeInterface|null executeAt]
      */
-    public function addEventQueue(array $event)
+    public function addEventQueue(array $event): void
     {
         $this->_eventQueue[] = $event;
-        $this->log('Event added to queue: '.json_encode($event));
+        $this->log('Event added to queue: ' . json_encode($event));
     }
 
     /**
      * Queue simulation - run at the end of execution
-     *
-     * @return void
      */
-    public function runEventQueue()
+    public function runEventQueue(): void
     {
-        foreach ($this->_eventQueue as $event) {
+        while ($event = array_shift($this->_eventQueue)) {
             [$eventMethod, $param] = $event;
             try {
+                if ( ! is_callable([$this->_pluginInstance, $eventMethod])) {
+                    throw new Exception(sprintf('The queued plugin method "%s" is not callable.', $eventMethod));
+                }
                 $this->_pluginInstance->$eventMethod($param);
-                $this->log('Event processed successfully: '.$eventMethod);
+                $this->log('Event processed successfully: ' . $eventMethod);
             } catch (Throwable $e) {
-                $this->log('Error processing event '.$eventMethod.': '.$e->getMessage());
+                $this->log('Error processing event ' . $eventMethod . ': ' . $e->getMessage());
             }
         }
     }
@@ -107,13 +127,11 @@ final class Middleware
     /**
      * Call the method of the plugin
      *
-     * @param string $method
-     * @return void
      * @throws Exception
      */
-    public function run($method)
+    public function run(string $method): void
     {
-        if ( ! is_callable($this->_plugin, $method)) {
+        if ( ! is_callable([$this->_pluginInstance, $method])) {
             throw new Exception(sprintf('The plugin method "%s" is not callable.', $method));
         }
         $this->_pluginInstance->$method();
@@ -121,18 +139,40 @@ final class Middleware
     }
 
     /**
-     * @return bool
+     * Run all cron methods configured under <crontab>/<schedule> in plugin.xml
+     *
+     * @return string[] Executed method names
+     * @throws Exception
      */
-    public function hasConnection()
+    public function runCrontab(string $schedule): array
     {
-        return $this->_pluginInstance->hasConnectionConfig();
+        $jobs = $this->getPluginInfo("crontab/{$schedule}");
+        if (empty($jobs) || ! is_array($jobs)) {
+            return [];
+        }
+        $executed = [];
+        foreach ($jobs as $jobIdentifier => $method) {
+            $method = trim((string) $method);
+            if ($method === '') {
+                continue;
+            }
+            $this->log(sprintf('Running cron job "%s" (%s) for schedule "%s".', $jobIdentifier, $method, $schedule));
+            $this->run($method);
+            $executed[] = $method;
+        }
+        return $executed;
+    }
+
+    public function hasConnection(): bool
+    {
+        return (bool) $this->_pluginInstance->hasConnectionConfig();
     }
 
     /**
      * @return string[]
-     * @throw Plugin_Exception
+     * @throws Plugin_Exception
      */
-    public function diagnostics()
+    public function diagnostics(): array
     {
         return $this->_pluginInstance->connectionDiagnostics(TRUE);
     }
@@ -140,10 +180,9 @@ final class Middleware
     /**
      * Subscribe for the Pub/Sub server events
      *
-     * @return void
      * @throws Exception
      */
-    public function subscribe()
+    public function subscribe(): void
     {
         $isActive = (bool) $this->getConfig('middleware/pubsub/active');
         if ( ! $isActive) {
@@ -151,8 +190,8 @@ final class Middleware
         }
 
         $server = array_map('trim', explode(':', strval($this->getConfig('middleware/pubsub/server'))));
-        $host = isset($server[0]) ? $server[0] : NULL;
-        $port = isset($server[1]) ? $server[1] : NULL;
+        $host = $server[0] ?? NULL;
+        $port = isset($server[1]) ? (int) $server[1] : NULL;
         if (empty($host)) {
             throw new Exception('The pub/sub host is not configured.');
         }
@@ -163,12 +202,12 @@ final class Middleware
         }
         $timeout = intval($this->getConfig('middleware/pubsub/timeout'));
         $credis = new Credis_Client($host, $port, $timeout);
-        $credis->pSubscribe($command.':*', function ($credis, $pattern, $channel, $message) {
-            list($key, $topic) = array_map('trim', explode(':', $channel, 2));
+        $credis->pSubscribe($command . ':*', function ($credis, $pattern, $channel, $message) {
+            [, $topic] = array_map('trim', explode(':', $channel, 2));
             $messageData = json_decode($message, TRUE);
             try {
-                $this->respond($topic, $messageData);
-            } catch (Exception $e) {
+                $this->respond($topic, new Varien_Object(is_array($messageData) ? $messageData : []));
+            } catch (Throwable $e) {
                 $this->logException($e);
             }
         });
@@ -179,18 +218,35 @@ final class Middleware
      *
      * @throws Exception
      */
-    public function respond(string $topic, Varien_Object $message): void
+    public function respond(string $topic, Varien_Object $message, ?string $eventTimestamp = NULL): void
     {
-        list($resource, $event) = explode(':', $topic, 2);
-        if ( ! $this->getConfig("plugin/{$this->_plugin}/events/{$resource}/{$event}") && $topic != 'test:ping') {
+        $topicParts = explode(':', $topic, 2);
+        if (count($topicParts) !== 2) {
+            throw new Exception(sprintf('Invalid event topic "%s".', $topic), 400);
+        }
+        [$resource, $event] = $topicParts;
+        if ( ! $this->getConfig("plugin/{$this->_plugin}/events/{$resource}/{$event}") && $topic !== 'test:ping') {
             throw new Exception(sprintf('The plugin is not configured to respond to the topic "%s".', $topic));
         }
-        $methodName = 'respond'.ucfirst($resource).ucfirst($event);
-        if ( ! is_callable($this->_plugin, $methodName)) {
+        $methodName = self::topicToMethodName($topic);
+        if ( ! is_callable([$this->_pluginInstance, $methodName])) {
             throw new Exception(sprintf('The plugin method "%s" is not callable.', $methodName));
+        }
+        if ( ! $message->hasData('event_timestamp')) {
+            $message->setData('event_timestamp', $eventTimestamp ?? gmdate('Y-m-d H:i:s'));
         }
         $this->_pluginInstance->$methodName($message);
         $this->runEventQueue();
+    }
+
+    /**
+     * Convert a ShipStream topic (e.g. "order:status_change") to its respond* method name ("respondOrderStatusChange").
+     * Matches WMS MWE_Plugin_Model_Subscription::respond().
+     */
+    public static function topicToMethodName(string $topic): string
+    {
+        $words = explode('_', str_replace(':', '_', $topic));
+        return 'respond' . implode('', array_map('ucfirst', $words));
     }
 
     /**
@@ -199,17 +255,20 @@ final class Middleware
      * @param string $data
      * @throws Exception
      */
-    public function webhookController($query, $headers, $data)
+    public function webhookController($query, $headers, $data): void
     {
         ini_set('zlib.output_compression', 'Off');
         header('Content-Encoding: none', TRUE);
         header('Connection: close', TRUE);
         ob_start();
 
+        if ( ! $this->_pluginInstance->getPluginInfo('info/webhooks/enabled')) {
+            throw new Exception('Webhooks are not enabled for this plugin.', 400);
+        }
         if ( ! $this->_pluginInstance->verifyWebhook($query, $headers, $data)) {
             throw new Exception('Webhook request not authenticated.', 403);
         }
-        ignore_user_abort(true);
+        ignore_user_abort(TRUE);
 
         // Process webhook after response is confirmed
         if ( ! $this->_pluginInstance->handleWebhook($query, $headers, $data)) {
@@ -222,7 +281,7 @@ final class Middleware
     /**
      * Respond to webhook. Can be called by plugin to allow plugin to respond early and keep working
      */
-    public function yieldWebhook()
+    public function yieldWebhook(): void
     {
         static $hasYielded = FALSE;
         if ( ! $hasYielded) {
@@ -231,7 +290,9 @@ final class Middleware
             header("Content-Length: $size", TRUE);
             http_response_code(200);
             ob_end_flush();
-            ob_flush();
+            if (ob_get_level() > 0) {
+                ob_flush();
+            }
             flush();
             if (function_exists('fastcgi_finish_request')) {
                 fastcgi_finish_request();
@@ -239,31 +300,25 @@ final class Middleware
         }
     }
 
-    /**
-     * @param $plugin
-     * @return string
-     */
-    public function getPluginPath($plugin)
+    public function getPluginPath(string $plugin): string
     {
-        return  BP . DS . 'app' . DS . 'code' . DS . 'community'. DS. str_replace('_', DS, $plugin);
+        return BP . DS . 'app' . DS . 'code' . DS . 'community' . DS . str_replace('_', DS, $plugin);
     }
 
     /**
      * Used by Middleware_Autoload to load plugin classes from plugin directory. Does not allow multiple
      * plugins to be auto-loaded in the same process.
      *
-     * @param string $suffix
-     * @return string
      * @throws Exception
      */
-    public function loadPluginClass($suffix)
+    public function loadPluginClass(string $suffix): bool
     {
-        $file = $this->getPluginPath($this->_plugin) . DS . str_replace(array('_','\\'), DS, $suffix). '.php';
+        $file = $this->getPluginPath($this->_plugin) . DS . str_replace(['_', '\\'], DS, $suffix) . '.php';
         if ( ! file_exists($file)) {
             throw new Exception(sprintf('The plugin file "%s" does not exist.', $file), 404);
         }
         require $file;
-        $class = $this->_plugin.$suffix;
+        $class = $this->_plugin . $suffix;
         if ( ! class_exists($class, FALSE)) {
             throw new Exception('The plugin class does not exist.', 404);
         }
@@ -299,7 +354,7 @@ final class Middleware
             }
 
             // Load local config and merge over plugin config
-            $localConfig = simplexml_load_file(BP.DS.'app'.DS.'etc'.DS.'local.xml', 'Varien_Simplexml_Element'); /* @var $localConfig Varien_Simplexml_Element */
+            $localConfig = simplexml_load_file(BP . DS . 'app' . DS . 'etc' . DS . 'local.xml', 'Varien_Simplexml_Element'); /* @var $localConfig Varien_Simplexml_Element */
             if ( ! $localConfig) {
                 throw new Exception('Could not load app/etc/local.xml');
             }
@@ -307,7 +362,7 @@ final class Middleware
             $this->_config = $pluginConfig;
         }
 
-        $result = $this->_config->descend('default/'.$path);
+        $result = $this->_config->descend('default/' . $path);
         if ($result === FALSE) {
             return NULL;
         }
@@ -321,7 +376,7 @@ final class Middleware
      * Retrieve static information value
      *
      * @param string $path
-     * @return null|string|Varien_Simplexml_Element[]
+     * @return null|string|array
      * @throws Exception
      */
     public function getPluginInfo($path)
@@ -350,7 +405,7 @@ final class Middleware
         if ($result === FALSE) {
             return NULL;
         }
-        return $result->hasChildren() ? (array) $result : $result->__toString();
+        return $result->hasChildren() ? $result->asArray() : $result->__toString();
     }
 
     /**
@@ -358,38 +413,33 @@ final class Middleware
      *
      * @param string $message
      * @param null|string $destination
-     * @return void
      */
-    public function log($message, $destination = NULL)
+    public function log($message, $destination = NULL): void
     {
-        if ($destination === NULL && php_sapi_name() === 'cli') {
+        if ($destination === NULL && PHP_SAPI === 'cli') {
             echo $message . "\n";
         }
         if ($destination === NULL) {
             $destination = $this->getConfig('middleware/system/log');
-            if ( ! $destination) {
+            if ( ! $destination || $destination === 'stdout') {
                 $destination = 'main.log';
             }
         }
-        error_log(date('c').' '.$message."\n", 3, BP . DS . 'logs' . DS . $destination);
+        error_log(date('c') . ' ' . $message . "\n", 3, BP . DS . 'logs' . DS . $destination);
     }
 
     /**
      * Write exception to log
-     *
-     * @param Throwable $e
-     * @return void
      */
-    public function logException(Throwable $e)
+    public function logException(Throwable $e, ?string $destination = NULL): void
     {
-        $this->log("\n" . $e->__toString());
+        $this->log("\n" . $e->__toString(), $destination);
     }
 
     /**
-     * @param string $name
      * @return false|resource
      */
-    public function getLogFileHandle($name)
+    public function getLogFileHandle(string $name)
     {
         if ( ! isset($this->_fileHandles[$name])) {
             $this->_fileHandles[$name] = fopen(BP . DS . 'logs' . DS . $name, 'a+');
@@ -397,82 +447,93 @@ final class Middleware
         return $this->_fileHandles[$name];
     }
 
+    private function _getCacheFilePath(string $key): string
+    {
+        $safeKey = preg_replace('/[^a-zA-Z0-9._-]/', '_', $key);
+        if ($safeKey !== $key || strlen($safeKey) > 100) {
+            $safeKey = substr($safeKey, 0, 64) . '-' . md5($key);
+        }
+        return BP . DS . 'tmp' . DS . 'cache-' . $this->_plugin . '-' . $safeKey . '.json';
+    }
+
     /**
-     * Load data from cache
+     * Load data from cache. Returns FALSE on cache miss (matching production).
      *
-     * @param string $key
-     * @return null|string|array
+     * @return mixed
      */
-    public function loadCache($key)
+    public function loadCache(string $key)
     {
-        $path = BP . DS . 'tmp' . DS . 'cache-'.$key;
+        $path = $this->_getCacheFilePath($key);
+        if ( ! file_exists($path)) {
+            return FALSE;
+        }
+        $raw = file_get_contents($path);
+        if ($raw === FALSE) {
+            return FALSE;
+        }
+        $entry = json_decode($raw, TRUE);
+        if ( ! is_array($entry) || ! array_key_exists('data', $entry)) {
+            @unlink($path);
+            return FALSE;
+        }
+        if (empty($entry['expires']) || time() < $entry['expires']) {
+            return $entry['data'];
+        }
+        @unlink($path);
+        return FALSE;
+    }
+
+    public function cacheTimestamp(string $key): ?int
+    {
+        $path = $this->_getCacheFilePath($key);
         if ( ! file_exists($path)) {
             return NULL;
         }
-        $data = unserialize(file_get_contents($path));
-        if ( ! $data['expires'] || time() < $data['expires']) {
-            return $data['data'];
-        } else {
-            unlink($path);
+        $raw = file_get_contents($path);
+        if ($raw === FALSE) {
             return NULL;
         }
+        $entry = json_decode($raw, TRUE);
+        if ( ! is_array($entry) || ! isset($entry['created'])) {
+            @unlink($path);
+            return NULL;
+        }
+        if (empty($entry['expires']) || time() < $entry['expires']) {
+            return (int) $entry['created'];
+        }
+        @unlink($path);
+        return NULL;
     }
 
     /**
-     * @param string $key
-     * @return int|null
-     */
-    public function cacheTimestamp($key)
-    {
-        $path = BP . DS . 'tmp' . DS . 'cache-'.$key;
-        if ( ! file_exists($path)) {
-            return NULL;
-        }
-        $data = unserialize(file_get_contents($path));
-        if ( ! $data['expires'] || time() < $data['expires']) {
-            return $data['created'];
-        } else {
-            unlink($path);
-            return NULL;
-        }
-    }
-
-    /**
-     * @param string $key
-     * @param string|array $data
-     * @param int|null $lifetime
+     * @param mixed $data
+     * @param bool|int|null $lifetime
      * @throws Exception
-     * @return bool
      */
-    public function saveCache($key, $data, $lifetime)
+    public function saveCache(string $key, $data, $lifetime): bool
     {
-        $path = BP . DS . 'tmp' . DS . 'cache-'.$key;
+        $path = $this->_getCacheFilePath($key);
         if ($lifetime === FALSE) {
             $lifetime = 7200;
         }
         $now = time();
-        $expires = $lifetime ? $now + $lifetime : NULL;
+        $expires = $lifetime ? $now + (int) $lifetime : NULL;
         if ( ! is_writable(dirname($path))) {
             throw new Exception('Cannot write to tmp directory.');
         }
-        return !! file_put_contents($path, serialize(array('data' => $data, 'created' => $now, 'expires' => $expires)));
+        $payload = json_encode(['data' => $data, 'created' => $now, 'expires' => $expires], JSON_THROW_ON_ERROR);
+        return file_put_contents($path, $payload, LOCK_EX) !== FALSE;
     }
 
-    /**
-     * @param $key
-     */
-    public function removeCache($key) {
-        $path = BP . DS . 'tmp' . DS . 'cache-'.$key;
+    public function removeCache(string $key): void
+    {
+        $path = $this->_getCacheFilePath($key);
         if (file_exists($path)) {
-            unlink($path);
+            @unlink($path);
         }
     }
 
-    /**
-     * @param string $file
-     * @return string
-     */
-    public function getLockFilePath($file)
+    public function getLockFilePath(string $file): string
     {
         return BP . DS . 'tmp' . DS . 'lock---' . $file;
     }
@@ -480,11 +541,9 @@ final class Middleware
     /**
      * Render page HTML
      *
-     * @param string $template
-     * @return string
      * @throws Exception
      */
-    public function renderPage($template)
+    public function renderPage(string $template): string
     {
         $dir = BP . DS . 'views';
         $fileName = pathinfo($template, PATHINFO_FILENAME);
@@ -517,27 +576,28 @@ final class Middleware
      * @param string $data
      * @throws Exception
      */
-    public function callbackController($method, $query, $headers, $data)
+    public function callbackController($method, $query, $headers, $data): void
     {
         ini_set('zlib.output_compression', 'Off');
         header('Content-Encoding: none', TRUE);
         header('Connection: close', TRUE);
         ob_start();
 
-        if (!$this->_pluginInstance->getPluginInfo('info/callbacks/enabled')) {
-            throw new Exception('Callbacks are not enabled for this plugin.', 409);
+        if ( ! $this->_pluginInstance->getPluginInfo('info/callbacks/enabled')) {
+            throw new Exception('Callbacks are not enabled for this plugin.', 400);
         }
-        if (empty($query['secret_key'])) {
-            throw new Exception('Unknown secret key.', 409);
+        if (empty($query['secret_key']) || ! is_string($query['secret_key'])) {
+            throw new Exception('Unknown secret key.', 400);
         }
-        if ($query['secret_key'] != $this->getConfig('middleware/api/secret_key')) {
-            throw new Exception('Invalid secret key.');
+        $expectedKey = (string) $this->getConfig('middleware/api/secret_key');
+        if ($expectedKey === '' || ! hash_equals($expectedKey, $query['secret_key'])) {
+            throw new Exception('Invalid secret key.', 403);
         }
-        $callMethod = $this->_pluginInstance->getPluginInfo('routes/'.$method);
+        $callMethod = $this->_pluginInstance->getPluginInfo('routes/' . $method);
         if ( ! $callMethod) {
-            throw new Exception('Unknown plugin method.', 409);
+            throw new Exception('Unknown plugin method.', 403);
         }
-        if ( ! is_callable(array($this->_pluginInstance, $callMethod))) {
+        if ( ! is_callable([$this->_pluginInstance, $callMethod])) {
             throw new Exception('Plugin method is not callable.', 409);
         }
         if (FALSE === ($response = $this->_pluginInstance->$callMethod($query, $headers, $data))) {
@@ -545,72 +605,51 @@ final class Middleware
         }
         $this->runEventQueue();
 
+        if ( ! is_string($response)) {
+            $response = json_encode((object) $response);
+        }
         echo $response;
     }
 
     /**
      * Get url for configuring a webhook in ShipStream to be able to respond to events
      *
-     * @return string
+     * @throws Exception
      */
-    public function getRespondUrl()
+    public function getRespondUrl(): string
     {
-        $url = trim($this->getConfig('middleware/system/base_url'));
+        $url = trim((string) $this->getConfig('middleware/system/base_url'));
         if ( ! $url) {
             throw new Exception('The base url is not configured (middleware/system/base_url).');
         }
         $params = [
             'plugin' => $this->_plugin,
         ];
-        $url .= (substr($url, -1) != '/' ? '/' : '').'respond.php?'.http_build_query($params, '', '&');
+        $url .= (substr($url, -1) != '/' ? '/' : '') . 'respond.php?' . http_build_query($params, '', '&');
         return $url;
     }
 
-    /**
-     * Get url for registering with third-party webhooks
-     *
-     * @return string
-     */
-    public function getWebhookUrl()
+    public function getWebhookUrl(): string
     {
         return $this->_pluginInstance->getWebhookUrl();
     }
 
-    /**
-     * Get callback url
-     *
-     * @return string
-     */
-    public function getCallbackUrl($method)
+    public function getCallbackUrl(?string $method): string
     {
         return $this->_pluginInstance->getCallbackUrl($method);
     }
 
-    /**
-     * Retrieve OAuth url
-     *
-     * @param array $params
-     * @return string
-     */
-    public function oauthGetUrl($params = array())
+    public function oauthGetUrl(array $params = []): string
     {
         return $this->_pluginInstance->oauthGetUrl($params);
     }
 
-    /**
-     * @param array $request
-     * @return void
-     */
-    public function oauthHandleRedirect(array $request)
+    public function oauthHandleRedirect(array $request): void
     {
         $this->_pluginInstance->oauthHandleRedirect($request);
     }
 
-    /**
-     * @param array $params
-     * @return void
-     */
-    public function oauthDisconnect(array $params)
+    public function oauthDisconnect(array $params = []): void
     {
         $this->_pluginInstance->oauthDisconnect($params);
     }

@@ -11,21 +11,26 @@
     "ext-intl": "*",
     "ext-json": "*",
     "ext-libxml": "*",
-    "ext-lzf": "*",
     "ext-mbstring": "*",
     "ext-simplexml": "*",
     "ext-soap": "*",
     "ext-sodium": "*",
-    "ext-yaml":"*",
+    "ext-yaml": "*",
     "ext-zip": "*",
     "guzzlehttp/guzzle": "^7.0",
+    "caseyamcl/guzzle_retry_middleware": "^2.8",
     "anik/loguzz": "^4.0",
     "monolog/monolog": "^2.2",
-    "firebase/php-jwt": "^6.2"
+    "firebase/php-jwt": "^7.0"
+  },
+  "require-dev": {
+    "phpunit/phpunit": "^9.6",
+    "dg/bypass-finals": "^1.9"
   },
   "config": {
     "platform": {
-      "php": "8.2"
+      "php": "8.4.1"
     }
   }
 }
+

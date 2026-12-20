@@ -1,9 +1,13 @@
 #!/bin/bash
-CMD=install
-if [[ -n $1 ]]; then CMD=$1; fi
-docker run --rm -it -v "$PWD:/app" -u "$(id -u):$(id -g)" composer $CMD \
-  --no-dev \
+CMD=${1:-install}
+shift || true
+TTY_FLAGS=""
+if [ -t 0 ] && [ -t 1 ]; then
+  TTY_FLAGS="-it"
+fi
+docker run --rm $TTY_FLAGS -v "$PWD:/app" -u "$(id -u):$(id -g)" composer "$CMD" \
   --prefer-dist \
   --optimize-autoloader \
   --no-interaction \
-  --ignore-platform-reqs
+  --ignore-platform-reqs \
+  "$@"

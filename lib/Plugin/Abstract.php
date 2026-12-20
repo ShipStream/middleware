@@ -2,10 +2,12 @@
 
 use Monolog\Formatter\LineFormatter;
 use Psr\Http\Message\RequestInterface;
+use Psr\Http\Message\ResponseInterface;
 use GuzzleHttp\HandlerStack;
-use GuzzleHttp\Handler\CurlHandler;
+use GuzzleHttp\Psr7\CachingStream;
 use GuzzleHttp\Client;
 use GuzzleHttp\Middleware;
+use GuzzleRetry\GuzzleRetryMiddleware;
 use Monolog\Handler\StreamHandler;
 use Monolog\Logger;
 use Loguzz\Middleware\LogMiddleware;
@@ -17,29 +19,33 @@ use MWE_EDI_Model_Document as Document;
  */
 abstract class Plugin_Abstract implements Plugin_Interface
 {
-    const EMERG   = 0;  // Emergency: system is unusable
-    const ALERT   = 1;  // Alert: action must be taken immediately
-    const CRIT    = 2;  // Critical: critical conditions
-    const ERR     = 3;  // Error: error conditions
-    const WARN    = 4;  // Warning: warning conditions
-    const NOTICE  = 5;  // Notice: normal but significant condition
-    const INFO    = 6;  // Informational: informational messages
-    const DEBUG   = 7;  // Debug: debug messages
+    public const EMERG   = 0;  // Emergency: system is unusable
+    public const ALERT   = 1;  // Alert: action must be taken immediately
+    public const CRIT    = 2;  // Critical: critical conditions
+    public const ERR     = 3;  // Error: error conditions
+    public const WARN    = 4;  // Warning: warning conditions
+    public const NOTICE  = 5;  // Notice: normal but significant condition
+    public const INFO    = 6;  // Informational: informational messages
+    public const DEBUG   = 7;  // Debug: debug messages
 
-    const PCD_TYPE_NAME = 'name';
-    const PCD_TYPE_COMPANY = 'company';
-    const PCD_TYPE_STREET = 'street';
-    const PCD_TYPE_TELEPHONE = 'telephone';
-    const PCD_TYPE_EMAIL = 'email';
+    public const PCD_TYPE_NAME = 'name';
+    public const PCD_TYPE_COMPANY = 'company';
+    public const PCD_TYPE_STREET = 'street';
+    public const PCD_TYPE_TELEPHONE = 'telephone';
+    public const PCD_TYPE_EMAIL = 'email';
 
-    const DOCUMENT_FORMAT_ZPL = 'zpl';
-    const DOCUMENT_FORMAT_PDF = 'pdf';
+    public const DOCUMENT_FORMAT_ZPL = 'zpl';
+    public const DOCUMENT_FORMAT_PDF = 'pdf';
 
-    const STATE_KEY_OAUTH_NONCE = 'oauth_nonce';
+    public const CACHE_TAG = 'plugin_data';
 
-    /** @var string */
-    private $code;
-    
+    public const STATE_KEY_OAUTH_NONCE = 'oauth_nonce';
+    final public const STATE_KEY_IS_REGISTERED = 'is_registered';
+    final public const STATE_KEY_REGISTERED_BY = 'registered_by';
+    final public const STATE_KEY_REGISTERED_AT = 'registered_at';
+
+    protected string $code;
+
     /** @var \Middleware */
     private $middleware;
 
@@ -49,31 +55,34 @@ abstract class Plugin_Abstract implements Plugin_Interface
     /** @var bool */
     private $_isDebug = FALSE;
 
-    /**
-     * @param string $code
-     */
+    /** @var mixed */
+    private $_oauthTokenData = NULL;
+
     final public function __construct(string $code)
     {
         $this->code = $code;
     }
 
-    /**
-     * @return string
-     */
     final protected function getAppTitle(): string
     {
         return $this->middleware->getConfig('middleware/system/app_title') ?: 'ShipStream';
     }
 
-
     /*
      * Abstract methods which may be overridden by plugins
      */
 
-    /**
-     * @return bool
-     */
     public function hasActivation(): bool
+    {
+        return FALSE;
+    }
+
+    /**
+     * Whether the plugin handles order status "packed". While a merchant has "Report Packed Orders as Complete
+     * (Legacy, Temporary)" enabled, the Merchant API reports packed orders to plugins that do not the way it did
+     * before that status existed.
+     */
+    public function isPackedOrderStatusSupported(): bool
     {
         return FALSE;
     }
@@ -101,9 +110,29 @@ abstract class Plugin_Abstract implements Plugin_Interface
     }
 
     /**
+     * Release anything held outside ShipStream for this subscription before a user deletes it.
+     * Throw a Mage_Core_Exception only for a failure the user can retry; it cancels the deletion.
+     *
+     * @return string[] Warnings
+     * @throws Mage_Core_Exception
+     */
+    public function beforeSubscriptionDelete(): array
+    {
+        return [];
+    }
+
+    /**
+     * Check or adjust the subscription's settings before every save of it.
+     * Throw a Mage_Core_Exception for a value the user must correct; it cancels the save.
+     *
+     * @throws Mage_Core_Exception
+     */
+    public function beforeSubscriptionSave(MWE_Plugin_Model_Subscription $subscription): void {}
+
+    /**
      * Reinstall the plugin without doing anything destructive (e.g. can update callback urls).
      *
-     * @return array
+     * @return string[]
      * @throws Plugin_Exception
      */
     public function reinstall(): array
@@ -123,9 +152,9 @@ abstract class Plugin_Abstract implements Plugin_Interface
     }
 
     /**
-     * @param $query
-     * @param $headers
-     * @param $data
+     * @param array $query
+     * @param array $headers
+     * @param string $data
      * @return bool
      */
     public function handleWebhook($query, $headers, $data)
@@ -136,6 +165,11 @@ abstract class Plugin_Abstract implements Plugin_Interface
     public function isOauthEnabled(): bool
     {
         return $this->getPluginInfo('info/oauth/enabled') && $this->getConfig('use_oauth');
+    }
+
+    public function oauthSupportsPostDisconnect(): bool
+    {
+        return FALSE;
     }
 
     /**
@@ -158,15 +192,15 @@ abstract class Plugin_Abstract implements Plugin_Interface
      * @param array $connectParams
      * @return string
      */
-    public function oauthGetConnectButton($connectParams = array()) {}
+    public function oauthGetConnectButton($connectParams = []) {}
 
     /**
-     * Get the button to disconnect from OAuth
+     * Disconnect from OAuth
      *
      * @param array $params
      * @return void
      */
-    public function oauthDisconnect($params = array()) {}
+    public function oauthDisconnect($params = []) {}
 
     /**
      * @return void
@@ -180,10 +214,14 @@ abstract class Plugin_Abstract implements Plugin_Interface
      */
     public function oauthTest() {}
 
+    public function oauthIsConnected(): bool
+    {
+        return (bool) $this->oauthGetTokenData();
+    }
+
     /**
-     * Return true  if the user should see the OAuth connect button while not connected.
+     * Return true if the user should see the OAuth connect button while not connected.
      * Return false if OAuth button should not be displayed (e.g. if using custom API key while in OAuth mode)
-     * @return bool
      */
     public function oauthReadyToConnect(): bool
     {
@@ -191,21 +229,134 @@ abstract class Plugin_Abstract implements Plugin_Interface
     }
 
     /**
-     * @return Plugin_IngestResult
+     * Determine if the plugin advertises a custom registration workflow.
+     */
+    public function isRegistrationEnabled(): bool
+    {
+        return ! empty($this->getPluginInfo('info/registration/enabled'));
+    }
+
+    /**
+     * Determine if the registration workflow has already been completed.
+     */
+    public function isRegistrationComplete(): bool
+    {
+        return (bool) $this->getState(self::STATE_KEY_IS_REGISTERED);
+    }
+
+    /**
+     * Handle registration requests posted from the admin UI.
+     *
+     * @throws Plugin_Exception
+     */
+    public function handleRegistrationRequest(array $payload): array
+    {
+        throw new Plugin_Exception('Registration is not implemented.');
+    }
+
+    public function register(array $state = []): array
+    {
+        if ( ! $this->isRegistrationEnabled()) {
+            throw new Integration_Exception('Registration is not supported.');
+        }
+        $state[self::STATE_KEY_IS_REGISTERED] = TRUE;
+        $state[self::STATE_KEY_REGISTERED_AT] = gmdate('Y-m-d H:i:s');
+        $state[self::STATE_KEY_REGISTERED_BY] = 'middleware';
+        $this->setState($state);
+        return $state;
+    }
+
+    public function unregister(array $state = []): void
+    {
+        if ( ! $this->isRegistrationEnabled()) {
+            throw new Integration_Exception('Registration is not supported.');
+        }
+        $state[self::STATE_KEY_IS_REGISTERED] = NULL;
+        $state[self::STATE_KEY_REGISTERED_AT] = NULL;
+        $state[self::STATE_KEY_REGISTERED_BY] = NULL;
+        $this->setState($state);
+    }
+
+    /**
+     * Determine whether activating the plugin requires accepting an EULA.
+     */
+    public function isEulaAcceptanceRequired(): bool
+    {
+        return ! empty($this->getPluginInfo('info/eula_description_html'));
+    }
+
+    /**
      * @throws Plugin_Exception
      */
     public function ingestPurchaseOrderMessage(Message $message): Plugin_IngestResult
     {
-        throw new Plugin_Exception('Unsupported message type.', NULL, NULL, 'Ingest message');
+        throw new Plugin_Exception('Unsupported message type.', 0, NULL, 'Ingest message');
     }
 
     /**
-     * @return Plugin_IngestResult
      * @throws Plugin_Exception
      */
     public function ingestAsnMessage(Message $message): Plugin_IngestResult
     {
-        throw new Plugin_Exception('Unsupported message type.', NULL, NULL, 'Ingest message');
+        throw new Plugin_Exception('Unsupported message type.', 0, NULL, 'Ingest message');
+    }
+
+    /**
+     * Check if SSCC label generation is supported and required for an order
+     */
+    public function canGenerateSSCCLabel(string $orderSource, stdClass $otherShippingOptions): bool
+    {
+        return FALSE;
+    }
+
+    /**
+     * Generate an SSCC label for a shipment
+     */
+    public function generateSSCCLabels(string $shipmentId, string $orderSource, int $copies, ?string $packType = NULL, $packRelatedId = NULL, string $format = 'zpl', bool $isDownload = FALSE): string
+    {
+        throw new Exception('Not implemented.');
+    }
+
+    /**
+     * Merge an array of documents
+     *
+     * @param string[] $documents
+     * @param string $format zpl or pdf
+     * @throws Plugin_Exception
+     */
+    public function mergeDocuments(array $documents, string $format): string
+    {
+        if (count($documents) === 0) {
+            return '';
+        }
+        switch ($format) {
+            case self::DOCUMENT_FORMAT_ZPL:
+                return implode("\n", $documents);
+            case self::DOCUMENT_FORMAT_PDF:
+                throw new Plugin_Exception('PDF document merging is only supported in production.');
+            default:
+                throw new Plugin_Exception('Only ZPL and PDF formats are supported.');
+        }
+    }
+
+    public function hasShippingAccount(): bool
+    {
+        return $this->getPluginInfo('info/carrier_config') !== NULL;
+    }
+
+    protected function getShippingAccountHttpClientCallback(): ?callable
+    {
+        return NULL;
+    }
+
+    protected function configureShippingAccountCarrierConfig(MWE_Core_Model_Shipping_Account_Carrier_Config $config): void {}
+
+    /**
+     * Get PCD types of given event data
+     */
+    public function getEventDataPcdTypes(?string $method, array $data): array
+    {
+        return [];
     }
 
     /*
@@ -217,7 +368,7 @@ abstract class Plugin_Abstract implements Plugin_Interface
      */
     final public function deactivateSelf(): void
     {
-        return;
+        $this->log('Plugin requested self-deactivation (no-op in middleware).', self::WARN);
     }
 
     /**
@@ -226,13 +377,13 @@ abstract class Plugin_Abstract implements Plugin_Interface
      * @param array $params
      * @return string
      */
-    final public function oauthGetUrl($params = array())
+    final public function oauthGetUrl($params = [])
     {
         $params = array_merge(
             $params,
             ['plugin' => $this->code]
         );
-        return $this->_getBaseUrl().'oauth.php?'.http_build_query($params, '', '&');
+        return $this->_getBaseUrl() . 'oauth.php?' . http_build_query($params, '', '&');
     }
 
     /**
@@ -242,22 +393,22 @@ abstract class Plugin_Abstract implements Plugin_Interface
      */
     final public function oauthGetRedirectUrl($area = NULL, $bypassGateway = FALSE)
     {
-        $params = array_merge(
-            ['plugin' => $this->code],
-            ['action' => 'redirect']
-        );
+        $params = [
+            'plugin' => $this->code,
+            'action' => 'redirect',
+        ];
         $query = [];
         foreach ($params as $key => $value) {
-            $query[] = $key.'/'.$value;
+            $query[] = $key . '/' . $value;
         }
-        return $this->_getBaseUrl().'oauth.php/'.implode('/', $query).'/';
+        return $this->_getBaseUrl() . 'oauth.php/' . implode('/', $query) . '/';
     }
 
     /**
      * @param array $stateData
-     * @return array
+     * @return string
      */
-    final function oauthGetStateData(array $stateData): string
+    final public function oauthGetStateData(array $stateData): string
     {
         $nonce = bin2hex(random_bytes(256));
         $this->setState(self::STATE_KEY_OAUTH_NONCE, $nonce);
@@ -268,14 +419,15 @@ abstract class Plugin_Abstract implements Plugin_Interface
     /**
      * @param string $data
      * @return array
+     * @throws Plugin_Exception
      */
-    final function oauthDecodeStateData(string $data): array
+    final public function oauthDecodeStateData(string $data): array
     {
         if ( ! $data) {
             throw new Plugin_Exception('Missing state data.');
         }
         try {
-            $data = json_decode(\Firebase\JWT\JWT::urlsafeB64Decode($data), TRUE, 2, JSON_THROW_ON_ERROR);
+            $data = json_decode(\Firebase\JWT\JWT::urlsafeB64Decode($data), TRUE, 16, JSON_THROW_ON_ERROR);
         } catch (Exception $e) {
             throw new Plugin_Exception('Invalid state data.');
         }
@@ -286,22 +438,65 @@ abstract class Plugin_Abstract implements Plugin_Interface
     }
 
     /**
-     * @param string $accessToken
+     * @param string|array|null $accessToken
+     * @param string|null $ifEquals Store it only in place of this stored token
      * @return mixed
-     * @throws Exception
+     * @throws Plugin_Exception
      */
-    final public function oauthSetTokenData($accessToken)
+    final public function oauthSetTokenData($accessToken, ?string $ifEquals = NULL)
     {
-        return $this->setState('oauth_access_token', $accessToken);
+        $this->_oauthTokenData = NULL;
+        $this->log('OAuth access token data updated.');
+        return $this->setState('oauth_access_token', $accessToken, $ifEquals);
     }
 
     /**
-     * @return string
-     * @throws Exception
+     * @return string|array|null
+     * @throws Plugin_Exception
      */
     final public function oauthGetTokenData()
     {
-        return $this->getState('oauth_access_token');
+        if ( ! $this->_oauthTokenData) {
+            $this->_oauthTokenData = $this->getState('oauth_access_token');
+        }
+        return $this->_oauthTokenData;
+    }
+
+    /**
+     * Forget the token read earlier, so that oauthGetTokenData() reads the stored one,
+     * which another process may have replaced.
+     */
+    final protected function oauthForgetTokenData(): void
+    {
+        $this->_oauthTokenData = '';
+    }
+
+    /**
+     * Retrieve the class identifier for the registration workflow.
+     */
+    final public function getRegistrationClass(): ?string
+    {
+        $class = $this->getPluginInfo('info/registration/class');
+        return is_string($class) ? $class : NULL;
+    }
+
+    /**
+     * Resolve the adminhtml url used for registration requests.
+     */
+    final public function getRegistrationUrl(): string
+    {
+        return $this->_getBaseUrl() . 'oauth.php?' . http_build_query(['plugin' => $this->code], '', '&');
+    }
+
+    /**
+     * Get the name of the user who completed registration
+     */
+    final public function getRegisteredByName(): ?string
+    {
+        if ( ! $this->isRegistrationComplete()) {
+            return NULL;
+        }
+        return $this->getState(self::STATE_KEY_REGISTERED_BY) ?: 'Middleware User';
     }
 
     /**
@@ -320,14 +515,14 @@ abstract class Plugin_Abstract implements Plugin_Interface
      * @return mixed
      * @throws Plugin_Exception
      */
-    final public function call($method, $args = array())
+    final public function call($method, $args = [])
     {
         try {
             return $this->_getClient()->call($method, $args, TRUE);
         } catch (Plugin_Exception $e) {
             throw $e;
         } catch (Throwable $e) {
-            throw new Plugin_Exception('Unexpected error: '.$e->getMessage(), $e->getCode(), $e);
+            throw new Plugin_Exception('Unexpected error: ' . $e->getMessage(), (int) $e->getCode(), $e);
         }
     }
 
@@ -341,10 +536,10 @@ abstract class Plugin_Abstract implements Plugin_Interface
     final public function setState($data, $value = NULL, $ifEquals = NULL)
     {
         if (is_string($data)) {
-            $data = $this->code.'_'.$data;
+            $data = $this->code . '_' . $data;
         } elseif (is_array($data)) {
             foreach ($data as $k => $v) {
-                $data[$this->code.'_'.$k] = $v;
+                $data[$this->code . '_' . $k] = $v;
                 unset($data[$k]);
             }
         }
@@ -355,24 +550,27 @@ abstract class Plugin_Abstract implements Plugin_Interface
      * @param array|string $keys
      * @param bool $detailed
      * @return array|string|null
-     * @throws Exception
+     * @throws Plugin_Exception
      */
     final public function getState($keys, $detailed = FALSE)
     {
         if (is_string($keys)) {
-            $keys = $this->code.'_'.$keys;
+            $keys = $this->code . '_' . $keys;
         } elseif (is_array($keys)) {
-            $keys = array_map(function($key){ return $this->code.'_'.$key; }, $keys);
+            $keys = array_map(fn($key) => $this->code . '_' . $key, $keys);
         }
         $data = $this->call('state.get', [$keys, $detailed]);
-        if (is_array($keys) && ! empty($data)) {
-            foreach ($data as $k => $v) {
-                $_k = preg_replace("/^{$this->code}_/", '', $k);
-                $data[$_k] = $v;
-                unset($data[$k]);
+        if (is_array($keys)) {
+            if ( ! empty($data)) {
+                foreach ($data as $k => $v) {
+                    $_k = preg_replace('/^' . preg_quote($this->code . '_', '/') . '/', '', $k);
+                    $data[$_k] = $v;
+                    unset($data[$k]);
+                }
             }
+            return $data;
         }
-        return $data;
+        return is_array($data) && empty($data) ? NULL : $data;
     }
 
     /**
@@ -391,7 +589,7 @@ abstract class Plugin_Abstract implements Plugin_Interface
      * Retrieve plugin information
      *
      * @param string $path
-     * @return null|string|Varien_Simplexml_Element[]
+     * @return null|string|array
      * @throws Exception
      */
     final public function getPluginInfo($path)
@@ -417,11 +615,11 @@ abstract class Plugin_Abstract implements Plugin_Interface
      */
     final public function getWarehouseName($id)
     {
-        if ( ! ($warehouses = $this->loadCache('$warehouseNames'))) {
+        if ( ! ($warehouseNames = $this->loadCache('$warehouseNames'))) {
             $warehouses = $this->call('warehouse.list');
             $warehouseNames = [];
             foreach ($warehouses as $warehouse) {
-                $warehouseNames[$warehouse['warehouse_id']] = $warehouse['name'];
+                $warehouseNames[$warehouse['warehouse_id']] = preg_replace('/, */', '-', $warehouse['name']);
             }
             $this->saveCache('$warehouseNames', $warehouseNames, 3600);
         }
@@ -439,22 +637,61 @@ abstract class Plugin_Abstract implements Plugin_Interface
     final public function getHttpClient(array $options)
     {
         if (empty($options['base_uri'])) {
-            throw new Exception('The "base_uri" option is required.');
+            throw new RuntimeException('The "base_uri" option is required.');
         }
         if (empty($options['handler'])) {
-            $handlerStack = new HandlerStack();
-            $handlerStack->setHandler(new CurlHandler());
+            $handlerStack = HandlerStack::create();
+            $handlerStack->push(GuzzleRetryMiddleware::factory());
             $options['handler'] = $handlerStack;
         }
-        $options['handler']->push(Middleware::httpErrors());
+        $options['handler']->push(Middleware::httpErrors(), 'http_errors');
 
-        $options['handler']->push(Middleware::mapRequest(function (RequestInterface $request) {
-            return $request->withHeader('User-Agent', 'ShipStream-Middleware/1.0 (Plugin;'.$this->code.')');
-        }));
+        $this->_initPassiveGuzzleMiddleware($options['handler']);
+
+        $defaultOptions = [
+            'allow_redirects' => FALSE,
+            'connect_timeout' => 2.0,
+            'timeout' => 30,
+            'max_retry_attempts' => 1,
+        ];
+        $options = array_merge($defaultOptions, $options);
+
+        return new Client($options);
+    }
+
+    final protected function _initPassiveGuzzleMiddleware(HandlerStack $handlerStack): void
+    {
+        $handlerStack->push(Middleware::mapRequest(function (RequestInterface $request) {
+            return $request->withHeader('User-Agent', 'ShipStream-Middleware/1.0 (Plugin;' . $this->code . ')');
+        }), 'user-agent');
+        $handlerStack->push(Middleware::mapRequest(function (RequestInterface $request) {
+            return $request->withHeader('X-ShipStream-RequestId', $this->getRequestId());
+        }), 'request-id');
 
         if ($this->_isDebug) {
+            $startTime = new stdClass();
+            $startTime->timestamp = NULL;
+            $handlerStack->push(Middleware::mapRequest(function (RequestInterface $request) use ($startTime) {
+                $startTime->timestamp = NULL;
+                return $request;
+            }), 'logger-start');
             $debugFileHandle = $this->middleware->getLogFileHandle('http_client.log');
             $logger = new Logger('http-requests');
+            $requestId = $this->getRequestId();
+            $logger->pushProcessor(function ($record) use ($startTime, $requestId) {
+                $record['extra']['request_id'] = $requestId;
+                if ( ! $startTime->timestamp) {
+                    $startTime->timestamp = new DateTime();
+                } else {
+                    $stopTime = new DateTime();
+                    $record['extra']['duration'] = round(
+                        ($stopTime->getTimestamp() + $stopTime->format('u') / 1e6)
+                        - ($startTime->timestamp->getTimestamp() + $startTime->timestamp->format('u') / 1e6),
+                        3
+                    );
+                }
+                return $record;
+            });
             $formatter = new LineFormatter("[%datetime%] %channel%.%level_name%: %message% %context% %extra%\n", NULL, TRUE, TRUE);
             $streamHandler = new StreamHandler($debugFileHandle);
             $streamHandler->setFormatter($formatter);
@@ -462,17 +699,13 @@ abstract class Plugin_Abstract implements Plugin_Interface
             $loggerOptions = [
                 'response_formatter' => new Plugin_ResponseFormatter(),
             ];
-            $options['handler']->push(new LogMiddleware($logger, $loggerOptions), 'logger');
+            $handlerStack->push(new LogMiddleware($logger, $loggerOptions), 'logger');
+            $handlerStack->push(Middleware::mapResponse(static function (ResponseInterface $response): ResponseInterface {
+                return $response->getBody()->isSeekable()
+                    ? $response
+                    : $response->withBody(new CachingStream($response->getBody()));
+            }), 'rewindable-response');
         }
-
-        $defaultOptions = [
-            'allow_redirects' => FALSE,
-            'connect_timeout' => 1.5,
-            'timeout' => 30,
-        ];
-        $options = array_merge($defaultOptions, $options);
-
-        return new Client($options);
     }
 
     /**
@@ -492,11 +725,12 @@ abstract class Plugin_Abstract implements Plugin_Interface
      * Write exception to log
      *
      * @param Exception $e
+     * @param string|null $log
      * @return void
      */
-    final public function logException(Exception $e)
+    final public function logException(Exception $e, $log = NULL)
     {
-        $this->middleware->logException($e);
+        $this->middleware->logException($e, $log);
     }
 
     /**
@@ -504,11 +738,11 @@ abstract class Plugin_Abstract implements Plugin_Interface
      * @param array|null $headers
      * @param string|null $prefix
      */
-    final public function debugLog($param1, $headers = null, $prefix = '')
+    final public function debugLog($param1, $headers = NULL, $prefix = '')
     {
         if ($param1 instanceof Exception) {
             $this->log($prefix . $param1->getMessage(), self::DEBUG);
-        } else if (is_array($headers)) {
+        } elseif (is_array($headers)) {
             $_headers = [];
             foreach ($headers as $key => $value) {
                 $_headers[] = "$key: $value";
@@ -519,17 +753,11 @@ abstract class Plugin_Abstract implements Plugin_Interface
         }
     }
 
-    /**
-     * @return string
-     */
     final public function get3PLName(): string
     {
-        return $this->middleware->getConfig('middleware/system/3pl_name');
+        return (string) ($this->middleware->getConfig('middleware/system/3pl_name') ?: '');
     }
 
-    /**
-     * @return string
-     */
     final public function getMerchantName(): string
     {
         return $this->middleware->getConfig('middleware/system/merchant_name') ?: 'Undefined Merchant';
@@ -542,11 +770,12 @@ abstract class Plugin_Abstract implements Plugin_Interface
 
     /**
      * Returns the base url for all external requests WITHOUT a trailing /
+     *
      * @throws Plugin_Exception
      */
     final public function getBaseExternalUrl(bool $skipTest = FALSE): string
     {
-        return $this->_getBaseUrl();
+        return rtrim($this->_getBaseUrl(), '/');
     }
 
     /**
@@ -565,45 +794,43 @@ abstract class Plugin_Abstract implements Plugin_Interface
         if ($method) {
             $params['method'] = $method;
         }
-        return $this->_getBaseUrl().'webhook.php?'.http_build_query($params, '', '&');
+        return $this->_getBaseUrl() . 'webhook.php?' . http_build_query($params, '', '&');
     }
 
     /**
      * Retrieve callback url, pass NULL to get a url containing a {{method}} placeholder.
      *
-     * @param string|null $method
-     * @return string
-     * @throws Exception
+     * @throws RuntimeException
      */
-    final public function getCallbackUrl($method)
+    final public function getCallbackUrl(?string $method): string
     {
-        if ($method && ! $this->getPluginInfo('routes/'.$method)) {
-            throw new Exception(sprintf('There is no route defined for %s in %s', $method, $this->code));
+        if ($method && ! $this->getPluginInfo('routes/' . $method)) {
+            throw new RuntimeException(sprintf('There is no route defined for %s in %s', $method, $this->code));
         }
         $params = [
             'plugin' => $this->code,
             'method' => $method ?? '{{method}}',
             'secret_key' => $this->middleware->getConfig('middleware/api/secret_key'),
         ];
-        return $this->_getBaseUrl().'callback.php?'.http_build_query($params, '', '&');
+        return $this->_getBaseUrl() . 'callback.php?' . http_build_query($params, '', '&');
     }
 
     /**
      * @param Exception $exception
      * @param string    $rawData
      * @param bool      $canNotify
-     * @param string|null $prefix
+     * @param string|null $subjectType
+     * @param string|null $subjectName
      */
-    final public function reportError(Exception $exception, $rawData, $canNotify, $prefix = NULL)
+    final public function reportError(Exception $exception, $rawData, $canNotify, $subjectType = NULL, $subjectName = NULL)
     {
-        // Wrap system exceptions
         if ( ! $exception instanceof Plugin_Exception) {
             $exception = new Plugin_Exception('Unexpected plugin error.', 0, $exception);
         }
 
         $notifyMsg = $canNotify ? 'Notified' : 'Not Notified';
-        $prefix = $prefix ?: '-';
-        $this->log("$prefix: {$exception->getMessage()} - $notifyMsg - Data:\n$rawData", self::ERR, 'errors.log');
+        $subject = trim(($subjectType ?: '') . ($subjectName ? " ($subjectName)" : '')) ?: '-';
+        $this->log("$subject: {$exception->getMessage()} - $notifyMsg - Data:\n$rawData", self::ERR, 'errors.log');
     }
 
     /**
@@ -619,15 +846,16 @@ abstract class Plugin_Abstract implements Plugin_Interface
      *
      * @param string $method
      * @param array $data
-     * @param null|int $executeAt - Unix Timestamp
+     * @param null|int|DateTimeInterface $executeAt - Unix Timestamp or DateTimeInterface
      * @return void
+     * @throws Plugin_Exception
      */
     final public function addEvent($method, array $data, $executeAt = NULL)
     {
         if (empty($method) || ! is_string($method)) {
             throw new Plugin_Exception('Invalid "method" event argument.');
         }
-        if ($executeAt && ( ! $executeAt instanceof DateTimeInterface || ! is_int($executeAt))) {
+        if ($executeAt !== NULL && ! $executeAt instanceof DateTimeInterface && ! is_int($executeAt)) {
             throw new Plugin_Exception('Invalid "execute_at" event argument.');
         }
         $this->middleware->addEventQueue([$method, new Varien_Object($data), $executeAt]);
@@ -636,26 +864,29 @@ abstract class Plugin_Abstract implements Plugin_Interface
     /**
      * Add multiple events to the plugin queue
      *
-     * @param array{method: string, data: array, execute_at: null|int|DateTime} $events
+     * @param array<int, array{method: string, data: array, execute_at?: null|int|DateTimeInterface}> $events
      * @return void
+     * @throws Plugin_Exception
      */
     final public function addEvents(array $events): void
     {
         foreach ($events as $event) {
+            if ( ! isset($event['method'])) {
+                throw new Plugin_Exception('Invalid "method" event argument.');
+            }
+            if ( ! isset($event['data']) || ! is_array($event['data'])) {
+                throw new Plugin_Exception('Invalid "data" event argument.');
+            }
             $this->addEvent($event['method'], $event['data'], $event['execute_at'] ?? NULL);
         }
     }
 
     /**
      * Call an event immediately
-     *
-     * @param string $method
-     * @param array $data
-     * @return void
      */
     final public function callEvent(string $method, array $data): void
     {
-        $this->$method($data);
+        $this->$method(new Varien_Object($data));
     }
 
     /**
@@ -684,12 +915,13 @@ abstract class Plugin_Abstract implements Plugin_Interface
      * @param string $snippet - A snippet of Javascript code.
      * @param array $arguments - A PHP hash with the keys being names of arguments and values being JSON-serializable values which will be converted to Javascript objects.
      * @param string $returnArg - The named argument which should be returned
-     * @return array
+     * @param bool $returnAsObjects
+     * @return mixed
      * @throws Plugin_Exception|Exception
      */
-    final public function applyScript($snippet, $arguments, $returnArg)
+    final public function applyScript($snippet, $arguments, $returnArg, $returnAsObjects = FALSE)
     {
-        // Do nothing, only supported in production
+        // Do nothing, only supported in production (requires ext-v8js)
         return $arguments[$returnArg];
     }
 
@@ -705,13 +937,13 @@ abstract class Plugin_Abstract implements Plugin_Interface
      */
     final public function applyScriptForOrder($snippet, $newOrderData, $arguments, &$output = NULL)
     {
-        // Do nothing, only supported in production
+        // Do nothing, only supported in production (requires ext-v8js)
         return $newOrderData;
     }
 
     /**
      * @param string $key
-     * @return array|null|string
+     * @return mixed Returns FALSE on cache miss (matching production)
      */
     final public function loadCache($key)
     {
@@ -729,7 +961,7 @@ abstract class Plugin_Abstract implements Plugin_Interface
 
     /**
      * @param string $key
-     * @param string $data
+     * @param mixed $data
      * @param bool|int $lifeTime
      * @throws Exception
      */
@@ -739,8 +971,9 @@ abstract class Plugin_Abstract implements Plugin_Interface
     }
 
     /**
-     * Remove Cache matching key
-     * @param $key
+     * Remove cache matching key
+     *
+     * @param string $key
      */
     final public function removeCache($key)
     {
@@ -748,7 +981,7 @@ abstract class Plugin_Abstract implements Plugin_Interface
     }
 
     /*
-     * DO NOT USE METHODS DECLARED BELOW THIS LINE
+     * Production-only / EDI / Shipping helper stubs
      */
 
     /**
@@ -759,137 +992,86 @@ abstract class Plugin_Abstract implements Plugin_Interface
         echo "Pong.\n";
     }
 
-    /**
-     * @param int $messageId
-     * @return Message|null
-     */
     final public function getMessage(int $messageId): ?Message
     {
-        throw new Exception('Not implemented.');
+        throw new Exception('Not implemented in middleware.');
     }
 
     /**
-     * @param int $orderEntityId
-     * @return MWE_EDI_Model_Resource_Message_Collection|MWE_EDI_Model_Message[]
+     * @return MWE_EDI_Model_Resource_Message_Collection|MWE_EDI_Model_Message[]|null
      */
     final public function getOrderMessages(int $orderEntityId): ?MWE_EDI_Model_Resource_Message_Collection
     {
-        throw new Exception('Not implemented.');
+        throw new Exception('Not implemented in middleware.');
     }
 
     /**
-     * @return Document
+     * @return MWE_EDI_Model_Resource_Message_Collection|MWE_EDI_Model_Message[]|null
      */
+    final public function getDeliveryMessages(int $deliveryId): ?MWE_EDI_Model_Resource_Message_Collection
+    {
+        throw new Exception('Not implemented in middleware.');
+    }
+
     final public function createDocument(): Document
     {
-        throw new Exception('Not implemented.');
+        throw new Exception('Not implemented in middleware.');
     }
 
-    /**
-     * Queue an EDI message for ingest
-     *
-     * @param MWE_EDI_Model_Message $message
-     * @return void
-     */
-    public function queueIngestMessage(MWE_EDI_Model_Message $message): void
+    final public function queueIngestMessage(Message $message): void
     {
-        throw new Exception('Not implemented.');
+        throw new Exception('Not implemented in middleware.');
     }
 
-    /**
-     * Ingest an EDI message
-     *
-     * @param MWE_EDI_Model_Message $message
-     * @return void
-     * @throws Plugin_Exception
-     */
-    public function ingestMessage(MWE_EDI_Model_Message $message): void
+    final public function ingestMessage(Message $message): void
     {
-        throw new Exception('Not implemented.');
+        throw new Exception('Not implemented in middleware.');
     }
 
-    /**
-     * Queue sending an OrderAck message
-     *
-     * @param MWE_EDI_Model_Message $purchaseOrderMessage
-     * @param string $orderId
-     * @return void
-     */
-    public function queueGenerateOrderAck(MWE_EDI_Model_Message $purchaseOrderMessage, string $orderId): void
+    final public function queueGenerateOrderAck(Message $purchaseOrderMessage, string $orderId): void
     {
-        throw new Exception('Not implemented.');
+        throw new Exception('Not implemented in middleware.');
     }
 
-    /**
-     * Send an OrderAck message
-     *
-     * @param MWE_EDI_Model_Message $purchaseOrderMessage
-     * @param string $orderId
-     * @return void
-     * @throws Plugin_Exception
-     */
-    public function generateOrderAck(MWE_EDI_Model_Message $purchaseOrderMessage, string $orderId): void
+    final public function generateOrderAck(Message $purchaseOrderMessage, string $orderId): void
     {
-        throw new Exception('Not implemented.');
+        throw new Exception('Not implemented in middleware.');
     }
 
-    /**
-     * Ingest an EDI message
-     *
-     * @param Varien_Object $data
-     * @return void
-     * @throws Exception
-     * @throws Plugin_Exception
-     */
     final public function ingestMessageEvent(Varien_Object $data): void
     {
-        throw new Exception('Not implemented.');
+        throw new Exception('Not implemented in middleware.');
     }
 
-    /**
-     * @param Document $document
-     * @return void
-     * @throws Plugin_Exception
-     * @throws Integration_Exception
-     */
     final public function emitDocument(Document $document): void
     {
-        throw new Exception('Not implemented.');
+        throw new Exception('Not implemented in middleware.');
     }
 
-    /**
-     * @return MWE_Integration_Model_Subscription|null
-     */
     final public function getIntegrationSubscription(): ?MWE_Integration_Model_Subscription
     {
-        throw new Exception('Not implemented.');
+        throw new Exception('Not implemented in middleware.');
     }
 
-    /**
-     * @param int $warehouseId
-     * @return DateTimeZone
-     */
     final public function getWarehouseTimeZone(int $warehouseId): DateTimeZone
     {
-        return new DateTimeZone('America/New_York');
+        $tz = $this->middleware->getConfig("warehouse/id-$warehouseId/timezone");
+        return new DateTimeZone($tz ?: ($this->middleware->getConfig('middleware/system/timezone') ?: 'America/New_York'));
     }
 
     /**
      * Get warehouse address
-     *
-     * @param int $warehouseId
-     * @return array
      */
     final public function getWarehouseAddress(int $warehouseId): array
     {
-        $address = $this->middleware->getConfig("warehouse/id-$warehouseId/address");
+        $address = $this->middleware->getConfig("warehouse/id-$warehouseId/address", FALSE);
         if ( ! $address) {
-            throw new Exception('Add address details to app/etc/local.xml');
+            throw new Exception("Add warehouse/id-$warehouseId/address details to app/etc/local.xml");
         }
-        $address = array_map('strval', (array)$address);
+        $address = array_map('strval', $address->asArray());
         foreach (['street', 'city', 'region', 'country', 'postcode'] as $field) {
             if (empty($address[$field])) {
-                throw new Exception('Address details missing field: '.$field);
+                throw new Exception('Address details missing field: ' . $field);
             }
         }
         return $address;
@@ -897,13 +1079,9 @@ abstract class Plugin_Abstract implements Plugin_Interface
 
     /**
      * Get SCAC by manifest courier code
-     *
-     * @param string $manifestCode
-     * @return string|null
      */
     final public function getScacByManifestCode(string $manifestCode): ?string
     {
-        // Not a full list, just enough for testing
         switch ($manifestCode) {
             case 'ups':
                 return 'UPS';
@@ -914,6 +1092,42 @@ abstract class Plugin_Abstract implements Plugin_Interface
             default:
                 return NULL;
         }
+    }
+
+    /**
+     * Get integration service level codes by shipping method
+     */
+    final public function getCarrierServiceLevelCodes(string $shippingMethod): array
+    {
+        return [];
+    }
+
+    /**
+     * Get integration service carrier routing by shipping method
+     */
+    final public function getCarrierRouting(string $shippingMethod, string $signatureRequired): ?string
+    {
+        return NULL;
+    }
+
+    /**
+     * Get shipping methods by SCAC + service level codes
+     *
+     * @param string|null $scac
+     * @param array $serviceLevelCodes
+     * @return string[]
+     */
+    final public function getShippingMethodsByScac(?string $scac, array $serviceLevelCodes): array
+    {
+        return [];
+    }
+
+    /**
+     * @throws Exception
+     */
+    final public function getShippingAccount()
+    {
+        throw new Exception('Not implemented in middleware.');
     }
 
     /**
@@ -952,17 +1166,18 @@ abstract class Plugin_Abstract implements Plugin_Interface
     {
         if ( ! $this->_client) {
             $this->_client = new Middleware_JsonClient(
-                array(
+                [
                     'base_url'  => $this->middleware->getConfig('middleware/api/base_url'),
                     'login'     => $this->middleware->getConfig('middleware/api/login'),
                     'password'  => $this->middleware->getConfig('middleware/api/password'),
                     'debug'     => $this->isDebug(),
-                ), array(
+                ], [
                     'timeout'   => 20,
-                    'useragent' => 'ShipStreamMiddleware/1.0 ('.$this->code.')',
+                    'useragent' => 'ShipStreamMiddleware/1.0 (' . $this->code . ')',
                     'keepalive' => TRUE,
-                ),
-                $this->middleware);
+                ],
+                $this->middleware
+            );
         }
         return $this->_client;
     }
@@ -975,7 +1190,7 @@ abstract class Plugin_Abstract implements Plugin_Interface
      */
     private function _getBaseUrl()
     {
-        $baseUrl = trim($this->middleware->getConfig('middleware/system/base_url'));
+        $baseUrl = trim((string) $this->middleware->getConfig('middleware/system/base_url'));
         if ( ! $baseUrl) {
             throw new Exception('The base url is not configured (middleware/system/base_url).');
         }
