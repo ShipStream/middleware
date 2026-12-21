@@ -6,7 +6,6 @@ RUN apt-get update -y \
        cron \
        libgmp-dev \
        libicu-dev \
-       libpcre3-dev \
        libpng-dev \
        libxml2-dev \
        libyaml-dev \
